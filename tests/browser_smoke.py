@@ -156,6 +156,20 @@ try:
                     got_frame = got_frame or msg[:2] == b"\xff\xd8"
                 elif json.loads(msg).get("type") == "meta":
                     got_meta = got_meta or "index.html" in json.loads(msg).get("url", "")
+            # Mouse mode: a real mouse click (not a tap) at a normalized point.
+            _, rect = await asyncio.to_thread(lambda: tool("me-test", "browser_eval", code=(
+                "(() => { const r = document.querySelector('#go').getBoundingClientRect();"
+                " document.getElementById('name').value = 'mouse';"
+                " window.__ptr = ''; document.querySelector('#go').addEventListener('pointerdown',"
+                " e => window.__ptr = e.pointerType);"
+                " return [(r.x + r.width / 2) / innerWidth, (r.y + r.height / 2) / innerHeight]; })()")))
+            x, y = json.loads(rect)
+            await ws.send(json.dumps({"type": "move", "x": 0.1, "y": 0.1}))
+            await ws.send(json.dumps({"type": "click", "x": x, "y": y}))
+            await asyncio.sleep(1.5)
+            _, clicked = await asyncio.to_thread(lambda: tool("me-test", "browser_eval", code=(
+                "[document.getElementById('out').textContent, window.__ptr,"
+                " navigator.userAgent.includes('Headless'), navigator.webdriver]")))
             await ws.send(json.dumps({"type": "scroll", "dx": 0, "dy": 200}))
             await ws.send(json.dumps({"type": "navigate", "url": URL + "page2.html"}))
             seen_nav = False
@@ -166,7 +180,7 @@ try:
                     seen_nav = True
             st = c.get("/browser").json()
             watched = next((t for t in st["tabs"] if t["owner"] == "me-test"), {})
-            return got_meta, got_frame, seen_nav, watched.get("viewers")
+            return got_meta, got_frame, seen_nav, watched.get("viewers"), clicked
 
     # follow mode (split screen): only attaches to an open tab, animates actions, doesn't pin it
     async def follow():
@@ -201,7 +215,10 @@ try:
     check("follow: tab still open while followed", pinned)
     check("follow: told when the tab closes", fclosed)
 
-    got_meta, got_frame, seen_nav, viewers = asyncio.run(view())
+    got_meta, got_frame, seen_nav, viewers, clicked = asyncio.run(view())
+    click_out, pointer, headless_ua, webdriver = json.loads(clicked)
+    check("live view mouse click is a real mouse click", click_out == "hi mouse" and pointer == "mouse", clicked)
+    check("browser doesn't announce itself as automated", not headless_ua and not webdriver, clicked)
     check("live view sends page info and frames", got_meta and got_frame, f"{got_meta} {got_frame}")
     check("live view input (navigate) works", seen_nav)
     check("watched tab counts its viewer", viewers == 1, str(viewers))

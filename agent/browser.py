@@ -31,6 +31,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import shutil
 import time
 from pathlib import Path
@@ -122,11 +123,28 @@ class Pool:
             (PROFILE / lock).unlink(missing_ok=True)   # left behind by a container restart
         if self.pw is None:
             self.pw = await async_playwright().start()
-        self.ctx = await self.pw.chromium.launch_persistent_context(
-            str(PROFILE), headless=True, viewport=PRESETS["phone"], device_scale_factor=2,
-            has_touch=True, args=["--disable-dev-shm-usage"],
-        )
+        self.ctx = await self._launch(self.user_agent)
+        if self.user_agent is None:
+            # Present as regular Chrome: sites refuse "HeadlessChrome" outright, even to the
+            # person driving the tab from the phone. The version is only known once it runs.
+            page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
+            ua = await page.evaluate("navigator.userAgent")
+            self.user_agent = ua.replace("HeadlessChrome", "Chrome")
+            if self.user_agent != ua:
+                await self.ctx.close()
+                self.ctx = await self._launch(self.user_agent)
         self.ctx.on("close", lambda _: self._lost())
+
+    user_agent: str | None = None
+
+    async def _launch(self, user_agent: str | None):
+        return await self.pw.chromium.launch_persistent_context(
+            str(PROFILE), headless=True, viewport=PRESETS["phone"], device_scale_factor=2,
+            has_touch=True, user_agent=user_agent,
+            # No navigator.webdriver / automation banner.
+            args=["--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+            ignore_default_args=["--enable-automation"],
+        )
 
     def _lost(self):
         self.ctx = None
@@ -783,6 +801,8 @@ async def view_socket(ws: WebSocket, owner: str):
     page = tab.page
     first_url = ws.query_params.get("url")
     last = {"hash": "", "at": 0.0}
+    _vp = page.viewport_size or PRESETS["phone"]
+    mouse = {"x": _vp["width"] / 2, "y": _vp["height"] / 2}
     sending = asyncio.Lock()
 
     async def send_frame(data: bytes):
@@ -864,8 +884,24 @@ async def view_socket(ws: WebSocket, owner: str):
             try:
                 if kind == "tap":
                     await page.touchscreen.tap(float(msg["x"]) * vp["width"], float(msg["y"]) * vp["height"])
+                elif kind in ("move", "click"):
+                    # Mouse mode on the phone: a real pointer that glides to the spot.
+                    x, y = float(msg["x"]) * vp["width"], float(msg["y"]) * vp["height"]
+                    dist = ((x - mouse["x"]) ** 2 + (y - mouse["y"]) ** 2) ** 0.5
+                    # Moves already stream from the finger; a click far from the pointer glides.
+                    steps = 1 if kind == "move" else max(1, min(25, int(dist / 12)))
+                    await page.mouse.move(x, y, steps=steps)
+                    mouse["x"], mouse["y"] = x, y
+                    if kind == "click":
+                        await page.mouse.down()
+                        await asyncio.sleep(0.06 + random.random() * 0.06)
+                        await page.mouse.up()
                 elif kind == "scroll":
-                    await page.mouse.move(vp["width"] / 2, vp["height"] / 2)
+                    if msg.get("x") is not None and msg.get("y") is not None:
+                        mouse["x"], mouse["y"] = float(msg["x"]) * vp["width"], float(msg["y"]) * vp["height"]
+                    else:
+                        mouse["x"], mouse["y"] = vp["width"] / 2, vp["height"] / 2
+                    await page.mouse.move(mouse["x"], mouse["y"])
                     await page.mouse.wheel(float(msg.get("dx") or 0), float(msg.get("dy") or 0))
                 elif kind == "text":
                     await page.keyboard.type(str(msg.get("text") or ""))
