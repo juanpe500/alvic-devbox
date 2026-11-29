@@ -24,8 +24,22 @@ def log(obj):
     with open(path, "a") as fh:
         fh.write(json.dumps(obj) + "\n")
 
+VALUED = {"--session-id", "--resume", "--settings", "--mcp-config", "--model", "--permission-mode"}
+positional = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] not in VALUED)]
+
+def turn(text):
+    hook("UserPromptSubmit")
+    log({"type": "user", "message": {"content": text}, "timestamp": "2026-11-25T10:00:00Z"})
+    time.sleep(0.3)
+    log({"type": "assistant", "message": {"content": [{"type": "text", "text": "echo: " + text},
+        {"type": "tool_use", "name": "Bash", "input": {"command": "ls -la"}}]}, "timestamp": "2026-11-25T10:00:01Z"})
+    hook("Stop")
+    print("echo:", text, flush=True)
+
 hook("SessionStart")
 print(f"fake claude {sid} {'resumed' if '--resume' in args else 'new'}", flush=True)
+if positional:
+    turn(positional[-1])
 for line in sys.stdin:
     text = line.strip()
     if not text:
@@ -34,10 +48,4 @@ for line in sys.stdin:
         print("remote control on", flush=True)
         log({"type": "system", "message": None, "rc": True})
         continue
-    hook("UserPromptSubmit")
-    log({"type": "user", "message": {"content": text}, "timestamp": "2026-11-25T10:00:00Z"})
-    time.sleep(0.3)
-    log({"type": "assistant", "message": {"content": [{"type": "text", "text": "echo: " + text},
-        {"type": "tool_use", "name": "Bash", "input": {"command": "ls -la"}}]}, "timestamp": "2026-11-25T10:00:01Z"})
-    hook("Stop")
-    print("echo:", text, flush=True)
+    turn(text)

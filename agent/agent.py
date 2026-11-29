@@ -571,13 +571,16 @@ def _project_dir(cwd: str) -> Path:
     return PROJECTS / "".join(c if c.isalnum() else "-" for c in cwd)
 
 
-def _claude_cmd(sess: dict, resume: bool) -> str:
+def _claude_cmd(sess: dict, resume: bool, prompt: str = "") -> str:
     parts = ["claude", "--resume" if resume else "--session-id", sess["uuid"],
              "--settings", str(CC_HOOKS), "--mcp-config", str(_mcp_config(sess["id"]))]
     if sess.get("model"):
         parts += ["--model", sess["model"]]
     if sess.get("permission_mode") and sess["permission_mode"] != "default":
         parts += ["--permission-mode", sess["permission_mode"]]
+    prompt = prompt.strip().lstrip("-").strip()
+    if prompt:
+        parts.append(prompt)   # interactive session that starts on this prompt
     return " ".join(_q(p) for p in parts)
 
 
@@ -611,10 +614,10 @@ TMUX_OPTS = ["start-server", ";", "set", "-g", "mouse", "on", ";", "set", "-g", 
              ";", "set", "-g", "history-limit", "50000", ";"]
 
 
-def _launch(sess: dict, resume: bool) -> None:
+def _launch(sess: dict, resume: bool, prompt: str = "") -> None:
     _trust_folder(sess["cwd"])
     tname = "cc-" + sess["id"]
-    cmd = _claude_cmd(sess, resume)
+    cmd = _claude_cmd(sess, resume, prompt)
     _tmux(*TMUX_OPTS, "new-session", "-d", "-s", tname, "-c", sess["cwd"], "-x", "120", "-y", "40",
           "-e", f"DEVBOX_CC_ID={sess['id']}",
           "bash", "-lc", f"{cmd}; exec bash -l")
@@ -724,8 +727,26 @@ async def cc_create(request: Request):
     }
     reg[sess["id"]] = sess
     _save_registry(reg)
-    _launch(sess, resume=bool(resume_uuid))
+    _launch(sess, resume=bool(resume_uuid), prompt=str(body.get("prompt") or "")[:8000])
     return _session_view(sess, _tmux_alive())
+
+
+@app.post("/claude/sessions/{sid}/send")
+async def cc_send(sid: str, request: Request):
+    """Type a message into a running session and submit it (queued by Claude if it's busy)."""
+    reg = _load_registry()
+    if sid not in reg:
+        raise HTTPException(404, "no such session")
+    tname = "cc-" + sid
+    if tname not in _tmux_alive():
+        raise HTTPException(409, "session is not running")
+    text = " ".join(str((await request.json()).get("text") or "").split())[:8000]
+    if not text:
+        raise HTTPException(400, "empty message")
+    _tmux("send-keys", "-t", tname, "-l", text)
+    await asyncio.sleep(0.15)
+    _tmux("send-keys", "-t", tname, "Enter")
+    return {"ok": True}
 
 
 @app.post("/claude/sessions/{sid}")

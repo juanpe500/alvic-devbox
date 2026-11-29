@@ -81,7 +81,23 @@ procs = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).st
 check("relaunched with --resume <same uuid>", f"--resume {a['uuid']}" in procs,
       "\n".join(line for line in procs.splitlines() if "claude" in line))
 
-for sid in (a["id"], b["id"]):
+p = c.post("/claude/sessions", json={"cwd": "repos/beta", "name": "with-prompt",
+                                     "prompt": "fix the 'login' bug"}).json()
+
+
+def user_turns(uuid_):
+    msgs = c.get("/claude/transcript", params={"uuid": uuid_}).json().get("messages", [])
+    return [m.get("text", "") for m in msgs if m["role"] == "user"]
+
+
+check("starts on the given prompt", wait_for(lambda: user_turns(p["uuid"]) == ["fix the 'login' bug"]),
+      str(user_turns(p["uuid"])))
+sent = c.post(f"/claude/sessions/{p['id']}/send", json={"text": "and add\na test"})
+check("send types a message into the session", sent.status_code == 200
+      and wait_for(lambda: user_turns(p["uuid"])[-1:] == ["and add a test"]), f"{sent.text} {user_turns(p['uuid'])}")
+check("send to an unknown session → 404", c.post("/claude/sessions/nope/send", json={"text": "x"}).status_code == 404)
+
+for sid in (a["id"], b["id"], p["id"]):
     c.delete(f"/claude/sessions/{sid}", params={"forget": "true"})
 check("forget removes from list", not c.get("/claude/sessions").json()["sessions"])
 
