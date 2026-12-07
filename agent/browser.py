@@ -20,6 +20,7 @@ Routes (bearer token like the rest of the agent):
   GET  /browser/shot/{owner}       preview (live screenshot, else the saved one)
   POST /browser/release/{owner}    save + close the live tab (keeps the preview)
   DELETE /browser/tabs/{owner}     close it and forget its saved state
+  POST /browser/shutdown           close every tab (previews kept) and quit Chromium
   POST /browser/config             {"slots": n | null}
   WS   /browser/view/{owner}       live view + input
 """
@@ -93,6 +94,10 @@ class Tab:
         self.viewers = 0     # full-screen watchers: they keep the tab open
         self.followers = 0   # split-screen watchers: animate, but let the tab close on its own
         self.lock = asyncio.Lock()
+        # Windows the page opened itself (target=_blank, window.open): nobody drives them, but
+        # they keep running their JS, so they close with the tab.
+        self.popups: list = []
+        page.on("popup", lambda popup: self.popups.append(popup))
 
     def watched(self) -> bool:
         return self.viewers + self.followers > 0
@@ -153,17 +158,38 @@ class Pool:
     async def shutdown(self):
         for owner in list(self.tabs):
             try:
-                await self._release_locked(owner)
+                await asyncio.wait_for(self._release_locked(owner), 15)
             except Exception:
                 pass
-        if self.ctx is not None:
-            try:
-                await self.ctx.close()
-            except Exception:
-                pass
-        if self.pw is not None:
-            await self.pw.stop()
+        self.tabs.clear()
+        ctx, pw = self.ctx, self.pw
         self.ctx = self.pw = None
+        try:
+            if ctx is not None:
+                await asyncio.wait_for(ctx.close(), 15)
+        except Exception:
+            pass
+        finally:
+            # Stopping the driver takes Chromium down with it even if close() hung.
+            if pw is not None:
+                try:
+                    await asyncio.wait_for(pw.stop(), 15)
+                except Exception:
+                    pass
+        self.empty_since = time.time()
+
+    async def close_all(self):
+        """The user's "close everything": save and close every tab, then quit Chromium. Doesn't
+        wait forever on a tab operation that's stuck holding the lock."""
+        try:
+            await asyncio.wait_for(self.lock.acquire(), 10)
+        except asyncio.TimeoutError:
+            await self.shutdown()
+            return
+        try:
+            await self.shutdown()
+        finally:
+            self.lock.release()
 
     # ── slots ──────────────────────────────────────────────────────────────
 
@@ -237,12 +263,11 @@ class Pool:
         if tab is None:
             return
         try:
-            await _save_state(tab)
+            await asyncio.wait_for(_save_state(tab), 15)
+        except Exception:
+            pass
         finally:
-            try:
-                await tab.page.close()
-            except Exception:
-                pass
+            await _close_pages(tab)
             if not self.tabs:
                 self.empty_since = time.time()
 
@@ -250,11 +275,20 @@ class Pool:
         async with self.lock:
             tab = self.tabs.pop(owner, None)
             if tab:
-                try:
-                    await tab.page.close()
-                except Exception:
-                    pass
+                await _close_pages(tab)
+                if not self.tabs:
+                    self.empty_since = time.time()
             shutil.rmtree(TABS_DIR / owner, ignore_errors=True)
+
+    def _strays(self) -> list:
+        """Pages open in Chromium that no tab owns (e.g. a popup whose tab already closed)."""
+        if self.ctx is None:
+            return []
+        owned = set()
+        for tab in self.tabs.values():
+            owned.add(tab.page)
+            owned.update(tab.popups)
+        return [p for p in self.ctx.pages if p not in owned and not p.is_closed()]
 
     # ── housekeeping ───────────────────────────────────────────────────────
 
@@ -277,6 +311,14 @@ class Pool:
                 and (st.get("ts") or 0) >= int(tab.last_used)
             if turn_over or now - tab.last_used > IDLE_RELEASE:
                 await self.release(owner)
+        async with self.lock:
+            for page in self._strays():
+                try:
+                    await asyncio.wait_for(page.close(), 10)
+                except Exception:
+                    pass
+        if not self.tabs and not self.empty_since:
+            self.empty_since = now   # a tab went away without going through release
         if self.ctx is not None and not self.tabs and self.empty_since \
                 and now - self.empty_since > BROWSER_IDLE_SHUTDOWN:
             async with self.lock:
@@ -303,11 +345,23 @@ class Pool:
                 "has_shot": live is not None or (TABS_DIR / owner / "shot.jpg").exists(),
             })
         tabs.sort(key=lambda t: (not t["active"], -t["ts"]))
+        try:
+            pages = len([p for p in self.ctx.pages if not p.is_closed()]) if self.ctx else 0
+        except Exception:
+            pages = 0
         return {"slots": self.slots(), "default_slots": default_slots(), "in_use": len(self.tabs),
-                "running": self.ctx is not None, "tabs": tabs}
+                "running": self.ctx is not None, "pages": pages, "tabs": tabs}
 
 
 pool = Pool()
+
+
+async def _close_pages(tab: Tab):
+    for page in [tab.page, *tab.popups]:
+        try:
+            await asyncio.wait_for(page.close(), 10)
+        except Exception:
+            pass
 
 
 def _load_meta(owner: str) -> dict:
@@ -753,6 +807,12 @@ async def browser_release(owner: str):
 async def browser_forget(owner: str):
     await pool.forget(_valid_owner(owner))
     return {"ok": True}
+
+
+@router.post("/browser/shutdown")
+async def browser_shutdown():
+    await pool.close_all()
+    return pool.status()
 
 
 @router.post("/browser/config")

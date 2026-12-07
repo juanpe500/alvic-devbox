@@ -170,7 +170,7 @@ systemctl restart alvic-devbox-firewall.service
 
 echo "==> Container $NAME (cpus=$CPUS memory=$MEMORY)"
 docker rm -f "$NAME" >/dev/null 2>&1 || true
-docker run -d --name "$NAME" --hostname "$NAME" \
+docker run -d --name "$NAME" --hostname "$NAME" --init \
     --network "$NETWORK" \
     --dns 1.1.1.1 --dns 8.8.8.8 \
     --cpus "$CPUS" --memory "$MEMORY" --memory-swap "$MEMORY" --pids-limit 2048 \

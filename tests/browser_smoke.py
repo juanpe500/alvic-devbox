@@ -29,7 +29,7 @@ def check(name, cond, detail=""):
 site = Path(tempfile.mkdtemp())
 (site / "index.html").write_text("""<!doctype html><title>Devbox test</title>
 <h1>Hello devbox</h1><input id="name"><button id="go">Go</button><p id="out"></p>
-<a id="next" href="page2.html">next</a>
+<a id="next" href="page2.html">next</a> <a id="pop" href="page2.html" target="_blank">popup</a>
 <script>document.getElementById('go').onclick = () => {
   document.getElementById('out').textContent = 'hi ' + document.getElementById('name').value;
   sessionStorage.setItem('x', '1'); };</script>""")
@@ -99,6 +99,18 @@ try:
     tool("alpha", "browser_close")
     res, text = tool("alpha", "browser_eval", code="sessionStorage.getItem('x')")
     check("reopen restores sessionStorage", '"1"' in text or text == "1", text)
+
+    # a window the page opens itself closes with its tab (it would otherwise keep running its JS)
+    tool("alpha", "browser_navigate", url=URL + "index.html")
+    tool("alpha", "browser_click", selector="#pop")
+    end = time.time() + 10
+    while time.time() < end and c.get("/browser").json()["pages"] < 2:
+        time.sleep(0.5)
+    check("popup counted in open pages", c.get("/browser").json()["pages"] >= 2, str(c.get("/browser").json())[:200])
+    tool("alpha", "browser_close")
+    st = c.get("/browser").json()
+    check("closing the tab closes its popup", st["in_use"] == 0 and st["pages"] == 0, str(st)[:200])
+    tool("alpha", "browser_navigate", url=URL + "index.html")
 
     # slot queue: one slot, beta waits until alpha closes
     c.post("/browser/config", json={"slots": 1})
@@ -228,6 +240,20 @@ try:
     check("forget", c.delete("/browser/tabs/me-test").status_code == 200
           and not any(t["owner"] == "me-test" for t in c.get("/browser").json()["tabs"]))
     check("bad owner rejected", c.post("/mcp/browser/..%2Fx", json={}).status_code in (400, 404))
+
+    # close everything: every tab saved and closed, Chromium quits, previews stay
+    tool("alpha", "browser_navigate", url=URL + "index.html")
+    tool("alpha", "browser_click", selector="#pop")
+    tool("epsilon", "browser_navigate", url=URL + "page2.html")
+    st = c.post("/browser/shutdown").json()
+    check("shutdown closes every tab and Chromium", st["in_use"] == 0 and st["pages"] == 0 and st["running"] is False,
+          str(st)[:300])
+    check("shutdown keeps the previews", {"alpha", "epsilon"} <= {t["owner"] for t in st["tabs"] if t["has_shot"]},
+          str(st)[:300])
+    res, text = tool("alpha", "browser_eval", code="location.pathname")
+    check("browser starts again after shutdown", "index.html" in text, text)
+    c.delete("/browser/tabs/alpha")
+    c.delete("/browser/tabs/epsilon")
 finally:
     server.terminate()
 
